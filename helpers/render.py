@@ -48,11 +48,13 @@ except Exception:
 # baseline roughly 30% up from the bottom on any aspect — clear of the UI on
 # every major vertical-video platform. Do not drop this below ~75 without a
 # specific reason.
+# Local override: this deliverable is 16:9 landscape (no vertical-platform UI
+# to clear) and the user asked for bottom captions — MarginV=30 ≈ 112px up.
 SUB_FORCE_STYLE = (
     "FontName=Helvetica,FontSize=18,Bold=1,"
     "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H00000000,"
     "BorderStyle=1,Outline=2,Shadow=0,"
-    "Alignment=2,MarginV=90"
+    "Alignment=2,MarginV=30"
 )
 
 # All renders are CFR at this rate; segment durations quantize to whole frames
