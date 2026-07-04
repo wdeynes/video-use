@@ -162,6 +162,8 @@ def extract_segment(
     out_path: Path,
     preview: bool = False,
     draft: bool = False,
+    zoom: float = 1.0,
+    vertical: bool = False,
 ) -> None:
     """Extract a cut range as its own MP4 with grade + 30ms audio fades baked in.
 
@@ -176,15 +178,24 @@ def extract_segment(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     portrait = is_portrait_source(source)
-    if draft:
-        scale = "scale=-2:1280" if portrait else "scale=1280:-2"
-    else:
-        scale = "scale=-2:1920" if portrait else "scale=1920:-2"
+    z = max(1.0, float(zoom))
 
     vf_parts: list[str] = []
     if is_hdr_source(source):
         vf_parts.append(TONEMAP_CHAIN)
-    vf_parts.append(scale)
+    if vertical and not portrait:
+        # 9:16 center crop from the full-res source (combined with the
+        # punch-in zoom so the crop happens once, before scaling).
+        vf_parts.append(f"crop=ih*9/16/{z:.4f}:ih/{z:.4f}")
+        vf_parts.append("scale=720:1280" if draft else "scale=1080:1920")
+    else:
+        if z > 1.0:
+            # punch-in: center crop then scale — lossless from a 4K source
+            vf_parts.append(f"crop=iw/{z:.4f}:ih/{z:.4f}")
+        if draft:
+            vf_parts.append("scale=-2:1280" if portrait else "scale=1280:-2")
+        else:
+            vf_parts.append("scale=-2:1920" if portrait else "scale=1920:-2")
     if grade_filter:
         vf_parts.append(grade_filter)
     vf = ",".join(vf_parts)
@@ -234,6 +245,7 @@ def extract_all_segments(
     edit_dir: Path,
     preview: bool,
     draft: bool = False,
+    vertical: bool = False,
 ) -> list[Path]:
     """Extract every EDL range into edit_dir/clips_graded/seg_NN.mov.
     Returns the ordered list of segment paths.
@@ -245,7 +257,8 @@ def extract_all_segments(
     resolved = resolve_grade_filter(edl.get("grade"))
     is_auto = resolved == "__AUTO__"
     clips_dir = edit_dir / (
-        "clips_draft" if draft else ("clips_preview" if preview else "clips_graded")
+        ("clips_draft" if draft else ("clips_preview" if preview else "clips_graded"))
+        + ("_v" if vertical else "")
     )
     clips_dir.mkdir(parents=True, exist_ok=True)
 
@@ -269,11 +282,16 @@ def extract_all_segments(
         else:
             seg_filter = resolved
 
+        zoom = float(r.get("zoom", 1.0))
         note = r.get("beat") or r.get("note") or ""
-        print(f"  [{i:02d}] {src_name}  {start:7.2f}-{end:7.2f}  ({duration:5.2f}s)  {note}")
+        ztag = f"  z{zoom:.2f}" if zoom > 1.0 else ""
+        print(f"  [{i:02d}] {src_name}  {start:7.2f}-{end:7.2f}  ({duration:5.2f}s){ztag}  {note}")
         if is_auto:
             print(f"        grade: {seg_filter or '(none)'}")
-        extract_segment(src_path, start, duration, seg_filter, out_path, preview=preview, draft=draft)
+        extract_segment(
+            src_path, start, duration, seg_filter, out_path,
+            preview=preview, draft=draft, zoom=zoom, vertical=vertical,
+        )
         seg_paths.append(out_path)
 
     return seg_paths
@@ -535,6 +553,11 @@ def build_final_composite(
     inputs: list[str] = ["-i", str(base_path)]
     for ov in overlays:
         ov_path = resolve_path(ov["file"], edit_dir)
+        # WebM/VP9 alpha lives in a side-channel that ffmpeg's native vp9
+        # decoder ignores; force libvpx-vp9 so transparent overlays stay
+        # transparent instead of compositing as opaque black.
+        if ov_path.suffix.lower() == ".webm":
+            inputs += ["-c:v", "libvpx-vp9"]
         inputs += ["-i", str(ov_path)]
 
     filter_parts: list[str] = []
@@ -558,9 +581,15 @@ def build_final_composite(
     # Subtitles LAST — Rule 1
     if has_subs:
         subs_abs = str(subtitles_path.resolve()).replace(":", r"\:").replace("'", r"\'")
-        filter_parts.append(
-            f"{current}subtitles='{subs_abs}':force_style='{SUB_FORCE_STYLE}'[outv]"
-        )
+        # filename= (named option) is required: ffmpeg 8's filtergraph parser
+        # rejects the positional quoted form when the path needs quoting.
+        if subtitles_path.suffix.lower() == ".ass":
+            # ASS files carry their own styles — force_style would clobber them.
+            filter_parts.append(f"{current}subtitles=filename='{subs_abs}'[outv]")
+        else:
+            filter_parts.append(
+                f"{current}subtitles=filename='{subs_abs}':force_style='{SUB_FORCE_STYLE}'[outv]"
+            )
         out_label = "[outv]"
     else:
         # Rename the last overlay output to [outv] for consistency
@@ -621,6 +650,11 @@ def main() -> None:
         action="store_true",
         help="Skip audio loudness normalization. Default is on (-14 LUFS, -1 dBTP, LRA 11).",
     )
+    ap.add_argument(
+        "--vertical",
+        action="store_true",
+        help="Render 9:16 (1080x1920) via full-res center crop. Per-range 'zoom' composes.",
+    )
     args = ap.parse_args()
 
     edl_path = args.edl.resolve()
@@ -633,7 +667,7 @@ def main() -> None:
 
     # 1. Extract per-segment (auto-grade per range if EDL grade is "auto")
     segment_paths = extract_all_segments(
-        edl, edit_dir, preview=args.preview, draft=args.draft
+        edl, edit_dir, preview=args.preview, draft=args.draft, vertical=args.vertical
     )
 
     # 2. Concat → base
@@ -643,6 +677,8 @@ def main() -> None:
         base_name = "base_preview.mov"
     else:
         base_name = "base.mov"
+    if args.vertical:
+        base_name = base_name.replace(".mov", "_v.mov")
     base_path = edit_dir / base_name
     concat_segments(segment_paths, base_path, edit_dir)
 
